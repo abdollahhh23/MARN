@@ -1,0 +1,17 @@
+# ERP Invoice Agent - Requirements
+# Windows Python 3.11 compatible
+#
+# DO NOT just `pip install -r requirements.txt` directly.
+# PyTorch must be installed FIRST with a special index URL.
+#
+# Instead run:   fix_windows.bat
+# Or manually:
+#   pip install torch==2.2.2 torchvision==0.17.2 --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
+
+easyocr==1.7.1
+opencv-python==4.9.0.80
+requests==2.31.0
+pandas==2.2.2
+Pillow==10.3.0
+numpy==1.26.4
