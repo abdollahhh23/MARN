@@ -1,496 +1,311 @@
 """
-=============================================================================
-  AUTONOMOUS ERP INVOICE AGENT  (v4 - final, Windows / Python 3.11)
-=============================================================================
-  Pipeline:
-    [Invoice Image] -> [OCR Cascade] -> [Ollama LLM] -> [Validator] -> [SQLite]
+Flask Web Application
+=====================
+Local web UI for invoice upload, extraction review, and export.
 
-  OCR CASCADE (tries in order, uses first that works):
-    1. EasyOCR    - best quality (needs torch installed first)
-    2. Tesseract  - solid fallback (needs binary + pytesseract)
-    3. PIL stub   - keeps pipeline alive, logs a warning
-
-  LLM: Ollama running locally on http://localhost:11434
-  DB:  erp_vault.db  (SQLite, auto-created)
-
-  QUICK START:
-    1. fix_windows.bat          <- run once to install all deps correctly
-    2. ollama serve             <- keep open in a separate terminal
-    3. ollama pull llama3       <- one-time model download
-    4. python generate_mock_invoices.py  <- create test invoices (optional)
-    5. python app.py            <- run the agent
-    6. python diagnose.py       <- run if anything breaks
-=============================================================================
+Run:
+  python app.py
+Then open: http://localhost:5000
 """
 
 import json
-import re
-import sqlite3
 import logging
-import sys
-import traceback
+import os
+import tempfile
+import time
 from pathlib import Path
-from datetime import datetime
 
-import cv2
-import requests
-import pandas as pd
+from dotenv import load_dotenv
+load_dotenv()
 
-# ---------------------------------------------------------------------------
-# CONFIGURATION  (edit here if needed)
-# ---------------------------------------------------------------------------
+from flask import Flask, request, jsonify, render_template, send_file
+from flask_cors import CORS
+from werkzeug.utils import secure_filename
 
-INVOICES_DIR   = Path("invoices")
-DB_PATH        = "erp_vault.db"
-OLLAMA_BASE    = "http://localhost:11434"
-OLLAMA_API     = OLLAMA_BASE + "/api/generate"
-OLLAMA_TAGS    = OLLAMA_BASE + "/api/tags"
-MODEL_PRIORITY = ["tinyllama", "gemma2", "llama3.2", "mistral", "phi3"]
-SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"}
-TOLERANCE      = 0.02   # max cents difference for subtotal+tax==total
+from invoice_extractor import InvoiceParser
 
 # ---------------------------------------------------------------------------
-# LOGGING
+# App setup
 # ---------------------------------------------------------------------------
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s  [%(levelname)-7s]  %(message)s",
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%H:%M:%S",
-    stream=sys.stdout,
 )
-log = logging.getLogger("erp_agent")
+logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# PRE-FLIGHT: check Ollama before touching any invoice
-# ---------------------------------------------------------------------------
+app = Flask(
+    __name__,
+    template_folder="web/templates",
+    static_folder="web/static",
+)
+CORS(app)
 
-def check_ollama() -> str:
-    """
-    Ping Ollama, list installed models, pick the best one.
-    Exits with a clear fix guide if anything is wrong.
-    """
-    log.info("--- PRE-FLIGHT: Ollama ---")
-    try:
-        requests.get(OLLAMA_BASE, timeout=5)
-        log.info("Ollama reachable at %s", OLLAMA_BASE)
-    except requests.exceptions.ConnectionError:
-        _fatal(
-            "Ollama is not running.\n"
-            "\n"
-            "  FIX:\n"
-            "    Terminal 1:  ollama serve\n"
-            "    Terminal 2:  ollama pull llama3\n"
-            "    Terminal 2:  python app.py\n"
-            "\n"
-            "  Download Ollama: https://ollama.com/download"
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024  # 32 MB
+app.config["UPLOAD_FOLDER"] = tempfile.gettempdir()
+
+ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp"}
+
+# Lazy-load the parser (avoids loading models at import time during tests)
+_parser: InvoiceParser = None
+
+
+def get_parser() -> InvoiceParser:
+    global _parser
+    if _parser is None:
+        logger.info("Initialising InvoiceParser (first request)…")
+        _parser = InvoiceParser(
+            model_path=os.getenv("MODEL_PATH", "data/models/distilbert-invoice-ner"),
+            ocr_engine=os.getenv("OCR_ENGINE", "tesseract"),
+            use_gpu=os.getenv("USE_GPU", "false").lower() == "true",
+            confidence_threshold=float(os.getenv("CONFIDENCE_THRESHOLD", "0.70")),
         )
+    return _parser
 
-    installed = []
+
+def allowed_file(filename: str) -> bool:
+    return Path(filename).suffix.lower() in ALLOWED_EXTENSIONS
+
+
+# ---------------------------------------------------------------------------
+# Web UI routes
+# ---------------------------------------------------------------------------
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+# ---------------------------------------------------------------------------
+# API routes
+# ---------------------------------------------------------------------------
+
+@app.route("/api/health", methods=["GET"])
+def health():
+    """Server status and model info."""
+    model_path = os.getenv("MODEL_PATH", "data/models/distilbert-invoice-ner")
+    return jsonify({
+        "status": "ok",
+        "model_path": model_path,
+        "model_fine_tuned": Path(model_path).exists(),
+        "ocr_engine": os.getenv("OCR_ENGINE", "tesseract"),
+        "confidence_threshold": float(os.getenv("CONFIDENCE_THRESHOLD", "0.70")),
+        "timestamp": time.time(),
+    })
+
+
+@app.route("/api/fields", methods=["GET"])
+def list_fields():
+    """List all extractable fields and their expected accuracy ranges."""
+    from invoice_extractor.fields import FIELD_ACCURACY, REQUIRED_FIELDS
+    return jsonify({
+        "fields": [
+            {
+                "name": name,
+                "required": name in REQUIRED_FIELDS,
+                "expected_accuracy_low":  rng[0],
+                "expected_accuracy_high": rng[1],
+            }
+            for name, rng in FIELD_ACCURACY.items()
+        ]
+    })
+
+
+@app.route("/api/extract", methods=["POST"])
+def extract():
+    """
+    Upload a single invoice and return extracted JSON.
+
+    Form fields:
+      file     : invoice file (required)
+      validate : "true" to include validation details (optional)
+    """
+    if "file" not in request.files:
+        return jsonify({"error": "No file provided"}), 400
+
+    file = request.files["file"]
+    if not file.filename:
+        return jsonify({"error": "Empty filename"}), 400
+    if not allowed_file(file.filename):
+        return jsonify({
+            "error": f"Unsupported file type. Allowed: {', '.join(ALLOWED_EXTENSIONS)}"
+        }), 400
+
+    filename = secure_filename(file.filename)
+    tmp_path = Path(app.config["UPLOAD_FOLDER"]) / filename
+
     try:
-        r = requests.get(OLLAMA_TAGS, timeout=10)
-        r.raise_for_status()
-        installed = [m["name"].split(":")[0] for m in r.json().get("models", [])]
-        log.info("Installed models: %s", installed or "(none found)")
+        file.save(str(tmp_path))
+        result = get_parser().process(str(tmp_path))
+        data = result.to_dict()
+
+        # Optionally strip verbose validation detail
+        if request.form.get("validate", "true").lower() != "true":
+            data.pop("validation", None)
+
+        return jsonify(data)
+
     except Exception as exc:
-        log.warning("Cannot list models (%s). Probing MODEL_PRIORITY.", exc)
+        logger.exception("Extraction failed")
+        return jsonify({"error": str(exc)}), 500
 
-    chosen = next(
-        (c for c in MODEL_PRIORITY
-         if not installed or any(c in n for n in installed)),
-        None
-    )
-    if not chosen:
-        _fatal(
-            "No usable LLM model installed.\n"
-            "  Have : %s\n"
-            "  Need : one of %s\n"
-            "\n"
-            "  FIX:  ollama pull llama3" % (installed, MODEL_PRIORITY)
-        )
-    log.info("Using model: %s", chosen)
-    return chosen
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
 
 
-def _fatal(msg: str) -> None:
-    border = "=" * 65
-    print("\n" + border + "\n  FATAL\n" + border)
-    for line in msg.splitlines():
-        print("  " + line)
-    print(border + "\n")
-    sys.exit(1)
-
-# ---------------------------------------------------------------------------
-# LAYER 1 - OCR CASCADE
-# ---------------------------------------------------------------------------
-
-# ── Engine A: EasyOCR ──────────────────────────────────────────────────────
-
-def _ocr_easyocr(image_path: str) -> str:
+@app.route("/api/batch", methods=["POST"])
+def batch():
     """
-    Best quality. Requires torch installed BEFORE easyocr.
-    Run fix_windows.bat which handles the correct install order.
+    Upload multiple invoices.
+    Returns a list of extracted results, one per file.
+
+    Form fields:
+      files[] : one or more invoice files
     """
-    import easyocr
-    reader  = easyocr.Reader(["en"], gpu=False, verbose=False)
-    results = reader.readtext(image_path, detail=1)
-    if not results:
-        raise RuntimeError("EasyOCR: no detections")
-    results_sorted = sorted(results, key=lambda r: r[0][0][1])
-    return "\n".join(t.strip() for (_, t, _) in results_sorted if t.strip())
+    files = request.files.getlist("files[]")
+    if not files:
+        return jsonify({"error": "No files provided"}), 400
 
-
-# ── Engine B: Tesseract ────────────────────────────────────────────────────
-
-def _ocr_tesseract(image_path: str) -> str:
-    """
-    Solid fallback. Two steps to install:
-      1. Binary:  https://github.com/UB-Mannheim/tesseract/wiki
-      2. Wrapper: pip install pytesseract
-    """
-    import pytesseract
-    from PIL import Image as PILImage
-    img  = PILImage.open(image_path).convert("RGB")
-    text = pytesseract.image_to_string(img, config="--psm 6")
-    if not text.strip():
-        raise RuntimeError("Tesseract: empty result")
-    return text.strip()
-
-
-# ── Engine C: PIL stub ─────────────────────────────────────────────────────
-
-def _ocr_pil_stub(image_path: str) -> str:
-    """
-    No extra install needed. Does NOT read pixels.
-    Keeps the pipeline alive so errors are logged, not crashed.
-    Replace with a real engine for production.
-    """
-    log.warning(
-        "PIL stub active -- no real OCR engine is installed.\n"
-        "  Run fix_windows.bat to install EasyOCR correctly."
-    )
-    return (
-        "STUB OCR -- no engine available for: %s\n"
-        "Install EasyOCR via fix_windows.bat." % Path(image_path).name
-    )
-
-
-# ── Cascade ────────────────────────────────────────────────────────────────
-
-OCR_ENGINES = [
-    ("EasyOCR",   _ocr_easyocr),
-    ("Tesseract", _ocr_tesseract),
-    ("PIL-stub",  _ocr_pil_stub),
-]
-
-
-def extract_text_from_image(image_path: str) -> str:
-    """
-    Try each OCR engine in order; return the first successful result.
-    Raises RuntimeError only if ALL engines fail completely.
-    """
-    log.info("OCR  <-- %s", image_path)
-
-    img = cv2.imread(image_path)
-    if img is None:
-        raise FileNotFoundError(
-            "Cannot open image: '%s'\n"
-            "  - Verify it is a valid JPG/PNG.\n"
-            "  - Move to a path with no spaces, e.g. C:\\erp\\invoices\\" % image_path
-        )
-
-    last_err = None
-    for name, fn in OCR_ENGINES:
-        try:
-            log.info("  Trying: %s", name)
-            text = fn(image_path)
-            if text and text.strip():
-                log.info("  %s succeeded: %d chars", name, len(text))
-                return text
-        except Exception as exc:
-            if "No module named" in str(exc):
-                log.warning("  %s not installed: %s", name, exc)
-            else:
-                log.warning("  %s failed: %s", name, exc)
-            last_err = exc
-
-    raise RuntimeError(
-        "All OCR engines failed for '%s'. Last error: %s\n"
-        "Run fix_windows.bat to fix EasyOCR." % (image_path, last_err)
-    )
-
-# ---------------------------------------------------------------------------
-# LAYER 2 - LLM AGENT  (Ollama)
-# ---------------------------------------------------------------------------
-
-EXTRACTION_PROMPT = """\
-You are a financial data-extraction agent. Read the invoice text below and \
-extract ONLY these five fields. Reply with ONE valid JSON object and \
-absolutely nothing else -- no explanation, no markdown fences, no comments.
-
-Required JSON schema (use null for any field you cannot find):
-{{
-  "vendor_name":  "<string>",
-  "invoice_date": "<YYYY-MM-DD or original string>",
-  "subtotal":     <number>,
-  "tax_amount":   <number>,
-  "grand_total":  <number>
-}}
-
-Rules:
-- Monetary values must be plain numbers without currency symbols.
-- Do NOT add extra keys.
-- Do NOT wrap in markdown code fences.
-
-Invoice text:
----
-{ocr_text}
----
-"""
-
-
-def call_llm_agent(ocr_text: str, model: str) -> dict:
-    """POST OCR text to Ollama; parse and return the five-field dict."""
-    payload = {
-        "model":  model,
-        "prompt": EXTRACTION_PROMPT.format(ocr_text=ocr_text),
-        "stream": False,
-        "options": {"temperature": 0.0, "num_predict": 400},
-    }
-
-    log.info("LLM  --> Ollama (model=%s) ...", model)
-    try:
-        resp = requests.post(OLLAMA_API, json=payload, timeout=180)
-        resp.raise_for_status()
-    except requests.exceptions.ConnectionError as exc:
-        raise RuntimeError(
-            "Ollama disconnected mid-run. Keep 'ollama serve' open.\n%s" % exc
-        ) from exc
-    except requests.exceptions.HTTPError as exc:
-        body = exc.response.text[:400] if exc.response else ""
-        raise RuntimeError("Ollama HTTP %s: %s" % (exc.response.status_code, body)) from exc
-
-    resp_json    = resp.json()
-    raw_response = resp_json.get("response", "")
-    log.info("LLM: %s", raw_response[:250].replace("\n", " "))
-
-    if not raw_response.strip():
-        raise ValueError("Ollama returned empty response: %s" % json.dumps(resp_json)[:400])
-
-    # Strip any markdown fences the model added despite instructions
-    cleaned = re.sub(r"```(?:json)?\s*|```", "", raw_response).strip()
-    m = re.search(r"\{.*?\}", cleaned, re.DOTALL)
-    if not m:
-        raise ValueError("No JSON object in LLM response:\n%s" % cleaned[:400])
-
-    try:
-        data = json.loads(m.group())
-    except json.JSONDecodeError as exc:
-        raise ValueError("JSON parse error: %s\nRaw: %s" % (exc, m.group()[:400])) from exc
-
-    for key in ("vendor_name", "invoice_date", "subtotal", "tax_amount", "grand_total"):
-        data.setdefault(key, None)
-
-    for field in ("subtotal", "tax_amount", "grand_total"):
-        val = data[field]
-        if isinstance(val, str):
-            stripped = re.sub(r"[^\d.]", "", val)
-            data[field] = float(stripped) if stripped else None
-        elif val is not None:
-            try:
-                data[field] = float(val)
-            except (TypeError, ValueError):
-                data[field] = None
-
-    log.info("Extracted: vendor=%s date=%s sub=%s tax=%s total=%s",
-             data["vendor_name"], data["invoice_date"],
-             data["subtotal"], data["tax_amount"], data["grand_total"])
-    return data
-
-# ---------------------------------------------------------------------------
-# LAYER 3 - VALIDATION
-# ---------------------------------------------------------------------------
-
-def validate_invoice(record: dict) -> dict:
-    """
-    Check subtotal + tax_amount == grand_total (+/- TOLERANCE).
-    Stamps 'status' and 'flag_reason' onto the record dict.
-    """
-    sub   = record.get("subtotal")
-    tax   = record.get("tax_amount")
-    total = record.get("grand_total")
-
-    if any(v is None for v in (sub, tax, total)):
-        missing = [k for k, v in
-                   {"subtotal": sub, "tax_amount": tax, "grand_total": total}.items()
-                   if v is None]
-        record["status"]      = "FLAGGED_FOR_REVIEW"
-        record["flag_reason"] = "Missing fields: %s" % ", ".join(missing)
-        log.warning("FLAGGED -- %s", record["flag_reason"])
-        return record
-
-    computed = round(sub + tax, 2)
-    actual   = round(total, 2)
-
-    if abs(computed - actual) <= TOLERANCE:
-        record["status"]      = "VALID"
-        record["flag_reason"] = ""
-        log.info("VALID: %.2f + %.2f = %.2f", sub, tax, total)
-    else:
-        record["status"]      = "FLAGGED_FOR_REVIEW"
-        record["flag_reason"] = (
-            "Math mismatch: %.2f + %.2f = %.2f  !=  grand_total %.2f"
-            % (sub, tax, computed, actual)
-        )
-        log.warning("FLAGGED -- %s", record["flag_reason"])
-    return record
-
-# ---------------------------------------------------------------------------
-# LAYER 4 - SQLITE PERSISTENCE
-# ---------------------------------------------------------------------------
-
-DDL = """
-CREATE TABLE IF NOT EXISTS invoices (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    source_file   TEXT,
-    vendor_name   TEXT,
-    invoice_date  TEXT,
-    subtotal      REAL,
-    tax_amount    REAL,
-    grand_total   REAL,
-    status        TEXT,
-    flag_reason   TEXT,
-    processed_at  TEXT
-);
-"""
-
-
-def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
-    conn.execute(DDL)
-    conn.commit()
-    log.info("SQLite ready: %s", db_path)
-    return conn
-
-
-def save_record(conn: sqlite3.Connection, record: dict, source_file: str) -> int:
-    cursor = conn.execute(
-        """INSERT INTO invoices
-           (source_file, vendor_name, invoice_date, subtotal, tax_amount,
-            grand_total, status, flag_reason, processed_at)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
-        (source_file,
-         record.get("vendor_name"),     record.get("invoice_date"),
-         record.get("subtotal"),        record.get("tax_amount"),
-         record.get("grand_total"),     record.get("status", "ERROR"),
-         record.get("flag_reason", ""), datetime.utcnow().isoformat()),
-    )
-    conn.commit()
-    log.info("DB row #%d saved [%s]", cursor.lastrowid, record.get("status"))
-    return cursor.lastrowid
-
-# ---------------------------------------------------------------------------
-# ORCHESTRATOR
-# ---------------------------------------------------------------------------
-
-def process_invoice(image_path: str, conn: sqlite3.Connection, model: str) -> dict:
-    """Run all four layers for one image. All errors are caught and persisted."""
-    log.info("-" * 60)
-    log.info("Processing: %s", image_path)
-
-    # Step 1: OCR
-    try:
-        ocr_text = extract_text_from_image(image_path)
-    except Exception as exc:
-        log.error("OCR FAILED -- %s\n%s", exc, traceback.format_exc())
-        rec = {
-            "status": "ERROR", "flag_reason": "[OCR] " + str(exc),
-            "vendor_name": None, "invoice_date": None,
-            "subtotal": None, "tax_amount": None, "grand_total": None,
-        }
-        save_record(conn, rec, image_path)
-        return rec
-
-    # Step 2: LLM
-    try:
-        record = call_llm_agent(ocr_text, model=model)
-    except Exception as exc:
-        log.error("LLM FAILED -- %s\n%s", exc, traceback.format_exc())
-        rec = {
-            "status": "ERROR", "flag_reason": "[LLM] " + str(exc),
-            "vendor_name": None, "invoice_date": None,
-            "subtotal": None, "tax_amount": None, "grand_total": None,
-        }
-        save_record(conn, rec, image_path)
-        return rec
-
-    # Step 3: Validate
-    record = validate_invoice(record)
-
-    # Step 4: Persist
-    save_record(conn, record, image_path)
-    return record
-
-# ---------------------------------------------------------------------------
-# BATCH LOOP
-# ---------------------------------------------------------------------------
-
-def run_invoice_batch(invoices_dir: str = str(INVOICES_DIR)) -> pd.DataFrame:
-    """Scan invoices/, run all four layers per image, print summary table."""
-    model = check_ollama()
-
-    folder = Path(invoices_dir)
-    if not folder.exists():
-        folder.mkdir(parents=True)
-        log.warning("Created '%s'. Add invoice images and re-run.", folder)
-
-    images = sorted(
-        f for f in folder.iterdir()
-        if f.is_file() and f.suffix.lower() in SUPPORTED_EXTS
-    )
-    if not images:
-        log.warning("No images found in '%s'. Add JPG/PNG files and re-run.", folder)
-        return pd.DataFrame()
-
-    log.info("Found %d image(s). Starting pipeline...", len(images))
-    conn    = init_db()
+    parser = get_parser()
     results = []
+    tmp_paths = []
 
-    for img_path in images:
-        rec = process_invoice(str(img_path), conn, model=model)
-        rec["source_file"] = img_path.name
-        results.append(rec)
+    try:
+        for file in files:
+            if not file.filename or not allowed_file(file.filename):
+                results.append({
+                    "source_file": file.filename,
+                    "error": "Unsupported file type",
+                    "needs_review": True,
+                })
+                continue
 
-    conn.close()
+            filename = secure_filename(file.filename)
+            tmp_path = Path(app.config["UPLOAD_FOLDER"]) / filename
+            tmp_paths.append(tmp_path)
+            file.save(str(tmp_path))
 
-    df       = pd.DataFrame(results)
-    show_col = [c for c in ["source_file", "vendor_name", "invoice_date",
-                             "subtotal", "tax_amount", "grand_total", "status"]
-                if c in df.columns]
-    border = "=" * 70
-    print("\n" + border)
-    print("  ERP INVOICE AGENT  --  BATCH SUMMARY")
-    print(border)
-    print(df[show_col].to_string(index=False))
-    print(border)
-    print("  VALID             : %d" % int((df["status"] == "VALID").sum()))
-    print("  FLAGGED_FOR_REVIEW: %d" % int((df["status"] == "FLAGGED_FOR_REVIEW").sum()))
-    print("  ERROR             : %d" % int((df["status"] == "ERROR").sum()))
-    print("  Saved to          : %s" % DB_PATH)
-    print(border + "\n")
+        for tmp_path in tmp_paths:
+            try:
+                result = parser.process(str(tmp_path))
+                results.append(result.to_dict())
+            except Exception as exc:
+                logger.warning(f"Failed to process {tmp_path.name}: {exc}")
+                results.append({
+                    "source_file": tmp_path.name,
+                    "error": str(exc),
+                    "needs_review": True,
+                })
 
-    non_valid = df[df["status"] != "VALID"]
-    if not non_valid.empty:
-        print("  Non-VALID details:")
-        for _, row in non_valid.iterrows():
-            print("    [%s] %s" % (row.get("status"), row.get("source_file")))
-            reason = str(row.get("flag_reason", ""))
-            if reason:
-                print("      -> %s" % reason[:220])
-        print()
+        flagged = sum(1 for r in results if r.get("needs_review"))
+        return jsonify({
+            "results": results,
+            "total": len(results),
+            "flagged": flagged,
+        })
 
-    return df
+    finally:
+        for p in tmp_paths:
+            if p.exists():
+                p.unlink()
 
+
+@app.route("/api/validate", methods=["POST"])
+def validate_invoice():
+    """
+    Validate the totals of already-extracted invoice data.
+    Accepts JSON body with invoice fields.
+    """
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({"error": "No JSON body provided"}), 400
+
+    from invoice_extractor.post_processor import _validate
+    validation = _validate(data)
+    return jsonify(validation)
+
+
+@app.route("/api/export/json", methods=["POST"])
+def export_json():
+    """
+    Accept extracted invoice JSON in request body,
+    return it as a downloadable .json file.
+    """
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({"error": "No JSON body"}), 400
+
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", delete=False, encoding="utf-8"
+    )
+    json.dump(data, tmp, indent=2, default=str)
+    tmp.close()
+
+    inv_no = (data.get("invoice_number") or "invoice").replace("/", "-")
+    filename = f"invoice_{inv_no}.json"
+
+    return send_file(tmp.name, as_attachment=True, download_name=filename,
+                     mimetype="application/json")
+
+
+@app.route("/api/export/csv", methods=["POST"])
+def export_csv():
+    """
+    Accept extracted invoice JSON, return as downloadable CSV.
+    """
+    import csv, io
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({"error": "No JSON body"}), 400
+
+    skip = {"line_items", "field_confidences", "validation", "review_flags"}
+    flat = {k: v for k, v in data.items() if k not in skip}
+
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=list(flat.keys()))
+    writer.writeheader()
+    writer.writerow(flat)
+
+    inv_no = (data.get("invoice_number") or "invoice").replace("/", "-")
+    filename = f"invoice_{inv_no}.csv"
+
+    from flask import Response
+    return Response(
+        output.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Error handlers
+# ---------------------------------------------------------------------------
+
+@app.errorhandler(413)
+def too_large(e):
+    return jsonify({"error": "File too large. Maximum size is 32 MB."}), 413
+
+
+@app.errorhandler(404)
+def not_found(e):
+    return jsonify({"error": "Endpoint not found"}), 404
+
+
+@app.errorhandler(500)
+def server_error(e):
+    return jsonify({"error": "Internal server error"}), 500
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    run_invoice_batch()
+    host  = os.getenv("FLASK_HOST", "0.0.0.0")
+    port  = int(os.getenv("FLASK_PORT", "5000"))
+    debug = os.getenv("FLASK_DEBUG", "false").lower() == "true"
+
+    logger.info(f"Starting Invoice Extractor web server on http://{host}:{port}")
+    app.run(host=host, port=port, debug=debug)
